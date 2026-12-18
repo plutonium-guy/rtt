@@ -3,6 +3,7 @@
 //! returns commands for the main loop to run against the engine.
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -23,26 +24,36 @@ const STATUS_TTL: Duration = Duration::from_secs(6);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetailTab {
     Files,
+    Peers,
     Speed,
     Info,
 }
 
 impl DetailTab {
-    pub const ALL: [DetailTab; 3] = [DetailTab::Files, DetailTab::Speed, DetailTab::Info];
+    pub const ALL: [DetailTab; 4] = [DetailTab::Files, DetailTab::Peers, DetailTab::Speed, DetailTab::Info];
     pub fn title(self) -> &'static str {
         match self {
             Self::Files => "Files",
+            Self::Peers => "Peers",
             Self::Speed => "Speed",
             Self::Info => "Info",
         }
     }
     fn next(self) -> Self {
-        match self {
-            Self::Files => Self::Speed,
-            Self::Speed => Self::Info,
-            Self::Info => Self::Files,
-        }
+        let i = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
     }
+}
+
+/// Smoothed transfer rate for one peer, derived from its byte counters.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerRate {
+    last_down: u64,
+    last_up: u64,
+    at: Instant,
+    /// Bytes per second.
+    pub down: f64,
+    pub up: f64,
 }
 
 /// Which control has focus on the "what & where" step.
@@ -160,6 +171,27 @@ pub enum Modal {
     Help,
 }
 
+/// What a mouse click on a screen region does. The UI records
+/// `(Rect, Click)` pairs while drawing; the reducer looks them up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Click {
+    /// Same as pressing this key (buttons, hints, folder chips).
+    Key(KeyEvent),
+    /// Main torrent list row.
+    Row(usize),
+    Tab(DetailTab),
+    /// Browser entry: first click selects, clicking it again opens/chooses.
+    Entry(usize),
+    /// File checkbox on the "what & where" step.
+    File(usize),
+    /// Start / Start paused buttons.
+    Button(DetailsFocus),
+    Remove(RemoveChoice),
+}
+
+/// Clickable regions from the last frame, topmost last.
+pub type Hits = RefCell<Vec<(Rect, Click)>>;
+
 #[derive(Debug)]
 pub enum AppEvent {
     Key(KeyEvent),
@@ -207,6 +239,10 @@ pub struct App {
     pub screen: Rect,
     /// Set when the next frame would differ from the last one drawn.
     pub dirty: bool,
+    /// Clickable regions recorded by the last draw.
+    pub hits: Hits,
+    /// Per-peer rates for the selected torrent, keyed by (torrent id, address).
+    pub peer_rates: HashMap<(usize, String), PeerRate>,
     status_visible: bool,
     pending_add_dir: Option<PathBuf>,
 }
@@ -228,6 +264,8 @@ impl App {
             listen_port: None,
             screen: Rect::new(0, 0, 120, 40),
             dirty: true,
+            hits: RefCell::new(Vec::new()),
+            peer_rates: HashMap::new(),
             status_visible: false,
             pending_add_dir: None,
         }
@@ -285,7 +323,7 @@ impl App {
         }
         match ev {
             AppEvent::Tick(views) => {
-                self.on_tick(views);
+                self.on_tick(views, Instant::now());
                 let visible = self.status_text().is_some();
                 if visible != self.status_visible {
                     self.status_visible = visible;
@@ -309,15 +347,50 @@ impl App {
                 vec![]
             }
             AppEvent::Paste(s) => self.on_paste(&s),
-            AppEvent::Mouse(m) => {
-                self.on_mouse(m);
-                vec![]
-            }
+            AppEvent::Mouse(m) => self.on_mouse(m),
             AppEvent::Key(k) => self.on_key(k),
         }
     }
 
-    fn on_tick(&mut self, views: Vec<TorrentView>) {
+    /// (down, up) bytes/s for a peer of torrent `id`.
+    pub fn peer_rate(&self, id: usize, addr: &str) -> (f64, f64) {
+        self.peer_rates.get(&(id, addr.to_owned())).map_or((0.0, 0.0), |r| (r.down, r.up))
+    }
+
+    fn update_peer_rates(&mut self, views: &[TorrentView], now: Instant) {
+        let mut seen = std::collections::HashSet::new();
+        for t in views {
+            for p in &t.peers {
+                let k = (t.id, p.addr.clone());
+                seen.insert(k.clone());
+                match self.peer_rates.get_mut(&k) {
+                    Some(r) => {
+                        let dt = now.duration_since(r.at).as_secs_f64();
+                        if dt >= 0.2 {
+                            let d = p.downloaded.saturating_sub(r.last_down) as f64 / dt;
+                            let u = p.uploaded.saturating_sub(r.last_up) as f64 / dt;
+                            // Exponential smoothing so the table doesn't flicker.
+                            r.down = 0.5 * r.down + 0.5 * d;
+                            r.up = 0.5 * r.up + 0.5 * u;
+                            r.last_down = p.downloaded;
+                            r.last_up = p.uploaded;
+                            r.at = now;
+                        }
+                    }
+                    None => {
+                        self.peer_rates.insert(
+                            k,
+                            PeerRate { last_down: p.downloaded, last_up: p.uploaded, at: now, down: 0.0, up: 0.0 },
+                        );
+                    }
+                }
+            }
+        }
+        self.peer_rates.retain(|k, _| seen.contains(k));
+    }
+
+    fn on_tick(&mut self, views: Vec<TorrentView>, now: Instant) {
+        self.update_peer_rates(&views, now);
         for t in &views {
             let push = |h: &mut HashMap<usize, VecDeque<u64>>, v: f64| {
                 let q = h.entry(t.id).or_default();
@@ -469,11 +542,17 @@ impl App {
             KeyCode::Char('K') | KeyCode::PageUp => self.file_scroll = self.file_scroll.saturating_sub(1),
             KeyCode::Tab => self.detail_tab = self.detail_tab.next(),
             KeyCode::Char('1') => self.detail_tab = DetailTab::Files,
-            KeyCode::Char('2') => self.detail_tab = DetailTab::Speed,
-            KeyCode::Char('3') => self.detail_tab = DetailTab::Info,
+            KeyCode::Char('2') => self.detail_tab = DetailTab::Peers,
+            KeyCode::Char('3') => self.detail_tab = DetailTab::Speed,
+            KeyCode::Char('4') => self.detail_tab = DetailTab::Info,
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
             KeyCode::Char('a') | KeyCode::Char('+') => {
                 self.open_add();
+            }
+            // A dropped file arriving as typed text (terminal without
+            // bracketed paste): start the add box with what's being typed.
+            KeyCode::Char(c @ ('/' | '~' | '\'' | '"')) => {
+                self.open_add().input.push(c);
             }
             KeyCode::Char(' ') => {
                 if let Some((id, _, state, _)) = sel {
@@ -554,42 +633,101 @@ impl App {
         cmds
     }
 
-    fn on_mouse(&mut self, m: MouseEvent) {
+    fn on_mouse(&mut self, m: MouseEvent) -> Vec<Cmd> {
         let pos = Position::new(m.column, m.row);
-        if let Some(Modal::Add(f)) = &mut self.modal {
-            let b = match &mut f.step {
-                AddStep::Source => &mut f.browser,
-                AddStep::PickFolder(b) => b,
-                AddStep::Details => return,
-            };
-            match m.kind {
-                MouseEventKind::ScrollDown => b.down(),
-                MouseEventKind::ScrollUp => b.up(),
-                _ => {}
-            }
-            return;
-        }
-        if self.modal.is_some() {
-            return;
-        }
-        let lay = crate::ui::main_layout(self.screen, self);
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(i) = lay.row_at(pos, self.selected, self.torrents.len()) {
-                    self.select(i as isize);
-                } else if let Some(t) = lay.tab_at(pos) {
-                    self.detail_tab = t;
+                let c = self.hits.borrow().iter().rev().find(|(r, _)| r.contains(pos)).map(|(_, c)| c.clone());
+                match c {
+                    Some(c) => self.on_click(c),
+                    None => vec![],
                 }
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let down = matches!(m.kind, MouseEventKind::ScrollDown);
+                if let Some(Modal::Add(f)) = &mut self.modal {
+                    let b = match &mut f.step {
+                        AddStep::Source => &mut f.browser,
+                        AddStep::PickFolder(b) => b,
+                        AddStep::Details => {
+                            let n = f.checked.len();
+                            f.file_sel = if down { (f.file_sel + 1).min(n.saturating_sub(1)) } else { f.file_sel.saturating_sub(1) };
+                            return vec![];
+                        }
+                    };
+                    if down { b.down() } else { b.up() }
+                    return vec![];
+                }
+                if self.modal.is_some() {
+                    return vec![];
+                }
+                let lay = crate::ui::main_layout(self.screen, self);
                 if lay.list.contains(pos) {
                     self.select(self.selected as isize + if down { 1 } else { -1 });
                 } else if lay.detail.contains(pos) {
                     self.file_scroll = if down { self.file_scroll + 1 } else { self.file_scroll.saturating_sub(1) };
                 }
+                vec![]
             }
-            _ => {}
+            _ => vec![],
+        }
+    }
+
+    fn on_click(&mut self, c: Click) -> Vec<Cmd> {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        match c {
+            Click::Key(k) => self.on_key(k),
+            Click::Row(i) => {
+                self.select(i as isize);
+                vec![]
+            }
+            Click::Tab(t) => {
+                self.detail_tab = t;
+                vec![]
+            }
+            Click::Entry(i) => {
+                let Some(Modal::Add(f)) = &mut self.modal else { return vec![] };
+                let open = match &mut f.step {
+                    AddStep::Source => {
+                        let again = f.browser.selected == i;
+                        f.browser.selected = i;
+                        if again {
+                            // Choosing from the browser, not the text box.
+                            f.input.clear();
+                        }
+                        again
+                    }
+                    AddStep::PickFolder(b) => {
+                        let again = b.selected == i;
+                        b.selected = i;
+                        again
+                    }
+                    AddStep::Details => false,
+                };
+                if open { self.on_key(enter) } else { vec![] }
+            }
+            Click::File(i) => {
+                if let Some(Modal::Add(f)) = &mut self.modal
+                    && let Some(c) = f.checked.get_mut(i)
+                {
+                    *c = !*c;
+                    f.file_sel = i;
+                    f.focus = DetailsFocus::Files;
+                }
+                vec![]
+            }
+            Click::Button(b) => {
+                if let Some(Modal::Add(f)) = &mut self.modal {
+                    f.focus = b;
+                }
+                self.on_key(enter)
+            }
+            Click::Remove(choice) => {
+                if let Some(Modal::Remove { choice: c, .. }) = &mut self.modal {
+                    *c = choice;
+                }
+                self.on_key(enter)
+            }
         }
     }
 }
@@ -775,6 +913,7 @@ mod tests {
             state: TorrentState::Live,
             file_count: 1,
             files: vec![FileView { name: "f".into(), len: 100, done: 50 }],
+            peers: vec![],
             out_dir: PathBuf::from("/tmp"),
             error: None,
         }
@@ -968,6 +1107,14 @@ mod tests {
     }
 
     #[test]
+    fn typed_path_on_main_opens_add() {
+        let mut app = App::new("/dl".into());
+        type_str(&mut app, "/a/x.torrent");
+        assert_eq!(flow(&app).input, "/a/x.torrent");
+        assert_eq!(app.update(key(KeyCode::Enter)), vec![Cmd::Preview("/a/x.torrent".into())]);
+    }
+
+    #[test]
     fn space_toggles_pause_resume() {
         let mut app = App::new("/dl".into());
         let mut paused = tv(2);
@@ -1002,11 +1149,41 @@ mod tests {
     fn tabs_by_number() {
         let mut app = App::new("/dl".into());
         app.update(ch('2'));
-        assert_eq!(app.detail_tab, DetailTab::Speed);
+        assert_eq!(app.detail_tab, DetailTab::Peers);
         app.update(ch('3'));
+        assert_eq!(app.detail_tab, DetailTab::Speed);
+        app.update(ch('4'));
         assert_eq!(app.detail_tab, DetailTab::Info);
         app.update(key(KeyCode::Tab));
         assert_eq!(app.detail_tab, DetailTab::Files);
+    }
+
+    #[test]
+    fn peer_rates_from_counters() {
+        use crate::engine::PeerView;
+        let peer = |down, up| PeerView {
+            addr: "1.2.3.4:6881".into(),
+            client: None,
+            via: "TCP".into(),
+            downloaded: down,
+            uploaded: up,
+            pieces: 0,
+            incoming: false,
+        };
+        let mut app = App::new("/dl".into());
+        let t0 = Instant::now();
+        let mut v = tv(1);
+        v.peers = vec![peer(0, 0)];
+        app.on_tick(vec![v.clone()], t0);
+        assert_eq!(app.peer_rate(1, "1.2.3.4:6881"), (0.0, 0.0));
+        v.peers = vec![peer(1_000_000, 100_000)];
+        app.on_tick(vec![v.clone()], t0 + Duration::from_secs(1));
+        let (d, u) = app.peer_rate(1, "1.2.3.4:6881");
+        assert_eq!((d, u), (500_000.0, 50_000.0), "half-weight smoothing of 1 MB/s");
+        // Peer disconnects → entry dropped.
+        v.peers = vec![];
+        app.on_tick(vec![v], t0 + Duration::from_secs(2));
+        assert!(app.peer_rates.is_empty());
     }
 
     #[test]
@@ -1050,25 +1227,98 @@ mod tests {
         assert!(app.dirty);
     }
 
+    /// Draw `app` into a test terminal (fills `app.hits`) and click the
+    /// first region whose action matches `want`.
+    fn click(app: &mut App, want: impl Fn(&Click) -> bool) -> Vec<Cmd> {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut t = Terminal::new(TestBackend::new(app.screen.width, app.screen.height)).unwrap();
+        t.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let r = app.hits.borrow().iter().find(|(_, c)| want(c)).map(|(r, _)| *r).expect("no such clickable region");
+        app.update(AppEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r.x + r.width / 2,
+            row: r.y,
+            modifiers: KeyModifiers::NONE,
+        }))
+    }
+
+    fn is_key(c: &Click, code: KeyCode) -> bool {
+        matches!(c, Click::Key(k) if k.code == code)
+    }
+
     #[test]
-    fn mouse_click_selects_row_and_tab() {
+    fn click_rows_tabs_and_footer() {
         let mut app = App::new("/dl".into());
         app.update(AppEvent::Resize(120, 40));
         app.update(AppEvent::Tick(vec![tv(1), tv(2), tv(3)]));
-        let lay = crate::ui::main_layout(app.screen, &app);
-        let click = |x, y| {
-            AppEvent::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: x,
-                row: y,
-                modifiers: KeyModifiers::NONE,
-            })
-        };
-        app.update(click(lay.list.x + 5, lay.list.y + 2 + 2));
+        click(&mut app, |c| *c == Click::Row(2));
         assert_eq!(app.selected, 2);
-        let (x, y) = lay.tab_pos(DetailTab::Info);
-        app.update(click(x, y));
+        click(&mut app, |c| *c == Click::Tab(DetailTab::Info));
         assert_eq!(app.detail_tab, DetailTab::Info);
+        assert_eq!(click(&mut app, |c| is_key(c, KeyCode::Char(' '))), vec![Cmd::Pause(3)]);
+        click(&mut app, |c| is_key(c, KeyCode::Char('a')));
+        assert!(matches!(app.modal, Some(Modal::Add(_))));
+        // Main-screen regions are not clickable under a dialog.
+        let before = app.selected;
+        let r = {
+            use ratatui::{Terminal, backend::TestBackend};
+            let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            t.draw(|f| crate::ui::draw(f, &app)).unwrap();
+            app.hits.borrow().iter().any(|(_, c)| matches!(c, Click::Row(_)))
+        };
+        assert!(!r);
+        assert_eq!(app.selected, before);
+    }
+
+    #[test]
+    fn click_through_add_flow() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("z.torrent"), b"x").unwrap();
+        std::fs::create_dir(tmp.path().join("movies")).unwrap();
+        let mut app = App::new(tmp.path().to_path_buf());
+        app.update(AppEvent::Resize(120, 40));
+        app.update(ch('a'));
+        if let Some(Modal::Add(f)) = &mut app.modal {
+            f.browser.cd(tmp.path());
+        }
+        // entries: .., movies/, z.torrent → click z twice (select, then choose).
+        assert!(click(&mut app, |c| *c == Click::Entry(2)).is_empty());
+        let want = tmp.path().join("z.torrent").display().to_string();
+        assert_eq!(click(&mut app, |c| *c == Click::Entry(2)), vec![Cmd::Preview(want.clone())]);
+        app.update(AppEvent::Preview(Ok(preview(&want, 2))));
+
+        click(&mut app, |c| *c == Click::File(1));
+        assert_eq!(flow(&app).checked, vec![true, false]);
+
+        // Folder: click "change", click movies twice to open, click "Use".
+        click(&mut app, |c| is_key(c, KeyCode::Char('c')));
+        assert!(matches!(flow(&app).step, AddStep::PickFolder(_)));
+        click(&mut app, |c| *c == Click::Entry(1));
+        click(&mut app, |c| *c == Click::Entry(1));
+        click(&mut app, |c| is_key(c, KeyCode::Char('s')));
+        assert_eq!(flow(&app).out_dir, tmp.path().join("movies"));
+
+        // Quick-pick chip 1 = the default folder.
+        click(&mut app, |c| is_key(c, KeyCode::Char('1')));
+        assert_eq!(flow(&app).out_dir, tmp.path());
+
+        let cmds = click(&mut app, |c| *c == Click::Button(DetailsFocus::StartPaused));
+        assert_eq!(cmds, vec![Cmd::Add { src: want, out: tmp.path().to_path_buf(), only: Some(vec![0]), paused: true }]);
+    }
+
+    #[test]
+    fn click_remove_choices() {
+        let mut app = App::new("/dl".into());
+        app.update(AppEvent::Resize(120, 40));
+        app.update(AppEvent::Tick(vec![tv(5)]));
+        app.update(ch('d'));
+        assert_eq!(click(&mut app, |c| *c == Click::Remove(RemoveChoice::Delete)), vec![Cmd::Remove(5, true)]);
+        app.update(ch('d'));
+        assert!(click(&mut app, |c| *c == Click::Remove(RemoveChoice::Cancel)).is_empty());
+        assert!(app.modal.is_none());
+        app.update(ch('?'));
+        click(&mut app, |c| is_key(c, KeyCode::Esc));
+        assert!(app.modal.is_none());
     }
 
     #[test]

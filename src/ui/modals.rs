@@ -6,9 +6,9 @@ use ratatui::{
     widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
-use super::{ACCENT, BAD, DIM, OK, SEL_BG, WARN, dim, hints, key, tilde, title};
+use super::{ACCENT, BAD, DIM, OK, SEL_BG, WARN, clickable_line, dim, hint_bar, hit, key, key_for, tilde, title};
 use crate::{
-    app::{AddFlow, AddStep, DetailsFocus, RemoveChoice},
+    app::{AddFlow, AddStep, Click, DetailsFocus, Hits, RemoveChoice},
     fmt,
     fsbrowse::{self, Browser},
 };
@@ -46,18 +46,18 @@ fn tail(s: &str, w: usize) -> String {
     format!("…{}", s.chars().skip(n - keep).collect::<String>())
 }
 
-pub fn help(f: &mut Frame, area: Rect) {
+pub fn help(f: &mut Frame, area: Rect, hits: &Hits) {
     let r = centered(area, 64, 26);
     let inner = frame(f, r, "Keyboard shortcuts", ACCENT);
     let rows: &[(&str, &str)] = &[
         ("Torrents", ""),
-        ("↑ ↓  click", "select"),
+        ("↑ ↓  click", "select (click anything on screen to use it)"),
         ("space", "pause / resume"),
         ("a  or paste", "add torrent (drag a .torrent file in to paste its path)"),
         ("o  enter", "open download folder"),
         ("d", "remove (choose keep or delete files)"),
-        ("1 2 3  tab", "files / speed / info"),
-        ("J K  wheel", "scroll file list"),
+        ("1 2 3 4  tab", "files / peers / speed / info"),
+        ("J K  wheel", "scroll files or peers"),
         ("q  ctrl-c", "quit"),
         ("Adding", ""),
         ("type / paste", "magnet link, URL or path"),
@@ -72,7 +72,7 @@ pub fn help(f: &mut Frame, area: Rect) {
         ("s  space", "use the current folder"),
         ("ctrl-h  ~", "hidden folders / home"),
     ];
-    let mut lines: Vec<Line> = rows
+    let lines: Vec<Line> = rows
         .iter()
         .map(|(k, v)| {
             if v.is_empty() {
@@ -82,46 +82,58 @@ pub fn help(f: &mut Frame, area: Rect) {
             }
         })
         .collect();
-    lines.push(Line::raw(""));
-    lines.push(Line::from(dim("esc to close")));
+    let n = lines.len() as u16;
     f.render_widget(Paragraph::new(lines), inner);
+    if inner.height > n + 1 {
+        let r = Rect::new(inner.x, inner.y + n + 1, inner.width, 1);
+        hint_bar(f, r, &[("esc", "close")], hits);
+    }
 }
 
-pub fn remove(f: &mut Frame, name: &str, choice: RemoveChoice, dir: &str, area: Rect) {
+pub fn remove(f: &mut Frame, name: &str, choice: RemoveChoice, dir: &str, area: Rect, hits: &Hits) {
     let r = centered(area, 70, 11);
     let inner = frame(f, r, "Remove torrent", if choice == RemoveChoice::Delete { BAD } else { ACCENT });
+    let [title_r, _, buttons, _, explain_r, hint] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    f.render_widget(Paragraph::new(Span::styled(name.to_owned(), Style::new().add_modifier(Modifier::BOLD))), title_r);
+    let b = |c: RemoveChoice, label: &str, color| (button(label, choice == c, color), Some(Click::Remove(c)));
+    clickable_line(
+        f,
+        buttons,
+        vec![
+            b(RemoveChoice::Keep, "Keep files", ACCENT),
+            (Span::raw("  "), None),
+            b(RemoveChoice::Delete, "Delete files", BAD),
+            (Span::raw("  "), None),
+            b(RemoveChoice::Cancel, "Cancel", DIM),
+        ],
+        hits,
+    );
     let explain = match choice {
         RemoveChoice::Keep => Line::from(vec![dim("Removes it from the list. Files stay in "), Span::raw(dir.to_owned())]),
         RemoveChoice::Delete => Line::from(Span::styled("Removes it and deletes the downloaded files. Can't be undone.", Style::new().fg(BAD))),
         RemoveChoice::Cancel => Line::from(dim("Leave everything as it is.")),
     };
-    let lines = vec![
-        Line::from(Span::styled(name.to_owned(), Style::new().add_modifier(Modifier::BOLD))),
-        Line::raw(""),
-        Line::from(vec![
-            button("Keep files", choice == RemoveChoice::Keep, ACCENT),
-            Span::raw("  "),
-            button("Delete files", choice == RemoveChoice::Delete, BAD),
-            Span::raw("  "),
-            button("Cancel", choice == RemoveChoice::Cancel, DIM),
-        ]),
-        Line::raw(""),
-        explain,
-        Line::raw(""),
-        hints(&[("← →", "choose"), ("enter", "confirm"), ("esc", "cancel")]),
-    ];
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    f.render_widget(Paragraph::new(explain).wrap(Wrap { trim: false }), explain_r);
+    hint_bar(f, hint, &[("← →", "choose"), ("enter", "confirm"), ("esc", "cancel")], hits);
 }
 
-pub fn add(f: &mut Frame, flow: &AddFlow, area: Rect) {
+pub fn add(f: &mut Frame, flow: &AddFlow, area: Rect, hits: &Hits) {
     match &flow.step {
-        AddStep::Source => add_source(f, flow, area),
-        AddStep::Details => add_details(f, flow, area),
-        AddStep::PickFolder(b) => pick_folder(f, flow, b, area),
+        AddStep::Source => add_source(f, flow, area, hits),
+        AddStep::Details => add_details(f, flow, area, hits),
+        AddStep::PickFolder(b) => pick_folder(f, b, area, hits),
     }
 }
 
-fn browser_list(f: &mut Frame, b: &Browser, area: Rect, highlight: bool) {
+fn browser_list(f: &mut Frame, b: &Browser, area: Rect, highlight: bool, hits: &Hits) {
     let w = area.width as usize;
     let items: Vec<ListItem> = b
         .entries
@@ -154,9 +166,14 @@ fn browser_list(f: &mut Frame, b: &Browser, area: Rect, highlight: bool) {
     });
     let mut st = ListState::default().with_selected(Some(b.selected));
     f.render_stateful_widget(list, area, &mut st);
+    // Click selects; clicking the selected entry again opens / chooses it.
+    let shown = (area.height as usize).min(b.entries.len().saturating_sub(st.offset()));
+    for i in 0..shown {
+        hit(hits, Rect::new(area.x, area.y + i as u16, area.width, 1), Click::Entry(st.offset() + i));
+    }
 }
 
-fn add_source(f: &mut Frame, flow: &AddFlow, area: Rect) {
+fn add_source(f: &mut Frame, flow: &AddFlow, area: Rect, hits: &Hits) {
     let r = centered(area, 96, area.height.saturating_sub(4).clamp(12, 34));
     let inner = frame(f, r, "Add torrent · step 1 of 2 · choose source", ACCENT);
     let [intro, input, state, _, path, list, err, hint] = Layout::vertical([
@@ -182,32 +199,35 @@ fn add_source(f: &mut Frame, flow: &AddFlow, area: Rect) {
         let x = input.x + 2 + (shown.chars().count() as u16).min(input.width.saturating_sub(3));
         f.set_cursor_position(Position::new(x, input.y));
     }
-    let state_line = if flow.resolving() {
-        Line::from(Span::styled("⟳ reading torrent… (magnet links can take a little while)", Style::new().fg(WARN)))
+    if flow.resolving() {
+        f.render_widget(
+            Paragraph::new(Span::styled("⟳ reading torrent… (magnet links can take a little while)", Style::new().fg(WARN))),
+            state,
+        );
     } else if !flow.input.is_empty() {
-        Line::from(vec![dim("press "), key("enter"), dim(" to continue")])
-    } else {
-        Line::raw("")
-    };
-    f.render_widget(Paragraph::new(state_line), state);
+        let enter = key_for("enter").map(Click::Key);
+        clickable_line(
+            f,
+            state,
+            vec![(dim("press "), None), (key("enter"), enter.clone()), (dim(" or "), None), (button("Continue", false, ACCENT), enter)],
+            hits,
+        );
+    }
 
     let b = &flow.browser;
     f.render_widget(Paragraph::new(Line::from(vec![dim("in "), Span::styled(tilde(&b.cwd), Style::new().fg(WARN))])), path);
     if b.entries.iter().all(|e| e.name == "..") {
         f.render_widget(Paragraph::new(dim("  no .torrent files or folders here — ← goes up")), list);
     } else {
-        browser_list(f, b, list, flow.input.is_empty());
+        browser_list(f, b, list, flow.input.is_empty(), hits);
     }
     if let Some(e) = &b.error {
         f.render_widget(Paragraph::new(Span::styled(e.as_str(), Style::new().fg(BAD))), err);
     }
-    f.render_widget(
-        Paragraph::new(hints(&[("↑↓", "move"), ("enter", "open / choose"), ("←", "up"), ("ctrl-h", "hidden"), ("esc", "cancel")])),
-        hint,
-    );
+    hint_bar(f, hint, &[("↑↓", "move"), ("enter", "open / choose"), ("←", "up"), ("ctrl-h", "hidden"), ("esc", "cancel")], hits);
 }
 
-fn add_details(f: &mut Frame, flow: &AddFlow, area: Rect) {
+fn add_details(f: &mut Frame, flow: &AddFlow, area: Rect, hits: &Hits) {
     let Some(p) = &flow.preview else { return };
     let n = p.files.len() as u16;
     let r = centered(area, 96, 16 + n.clamp(1, 12));
@@ -241,22 +261,27 @@ fn add_details(f: &mut Frame, flow: &AddFlow, area: Rect) {
     let focused = flow.focus == DetailsFocus::SaveTo;
     let dir = tilde(&flow.out_dir);
     let dir_w = save.width.saturating_sub(24) as usize;
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("Save to  ", Style::new().fg(if focused { ACCENT } else { DIM }).add_modifier(Modifier::BOLD)),
-            Span::styled(format!(" {} ", tail(&dir, dir_w)), Style::new().bg(SEL_BG)),
-            Span::raw("  "),
-            button("change", focused, ACCENT),
-        ])),
+    let change = key_for("c").map(Click::Key);
+    clickable_line(
+        f,
         save,
+        vec![
+            (Span::styled("Save to  ", Style::new().fg(if focused { ACCENT } else { DIM }).add_modifier(Modifier::BOLD)), change.clone()),
+            (Span::styled(format!(" {} ", tail(&dir, dir_w)), Style::new().bg(SEL_BG)), change.clone()),
+            (Span::raw("  "), None),
+            (button("change", focused, ACCENT), change),
+        ],
+        hits,
     );
-    let mut q = vec![dim("         ")];
+    let mut q = vec![(dim("         "), None)];
     for (i, d) in flow.recent.iter().enumerate() {
         let current = *d == flow.out_dir;
-        q.push(key(&format!("{}", i + 1)));
-        q.push(Span::styled(format!(" {}  ", tilde(d)), if current { Style::new().fg(OK) } else { Style::new().fg(DIM) }));
+        let c = char::from_digit(i as u32 + 1, 10).and_then(|c| key_for(&c.to_string())).map(Click::Key);
+        q.push((key(&format!("{}", i + 1)), c.clone()));
+        q.push((Span::styled(format!(" {}", tilde(d)), if current { Style::new().fg(OK) } else { Style::new().fg(DIM) }), c));
+        q.push((Span::raw("  "), None));
     }
-    f.render_widget(Paragraph::new(Line::from(q)), quick);
+    clickable_line(f, quick, q, hits);
     let need = flow.selected_bytes();
     let space_line = match (flow.free, flow.fits()) {
         (Some(free), Some(true)) => Line::from(vec![
@@ -306,24 +331,30 @@ fn add_details(f: &mut Frame, flow: &AddFlow, area: Rect) {
     let list = List::new(items).highlight_style(if ffocus { Style::new().bg(SEL_BG).add_modifier(Modifier::BOLD) } else { Style::new() });
     let mut st = ListState::default().with_selected(Some(flow.file_sel));
     f.render_stateful_widget(list, flist, &mut st);
+    let shown = (flist.height as usize).min(p.files.len().saturating_sub(st.offset()));
+    for i in 0..shown {
+        hit(hits, Rect::new(flist.x, flist.y + i as u16, flist.width, 1), Click::File(st.offset() + i));
+    }
 
     let adding = flow.adding;
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            dim("         "),
-            button(if adding { "Starting…" } else { "Start download" }, flow.focus == DetailsFocus::Start, OK),
-            Span::raw("   "),
-            button("Start paused", flow.focus == DetailsFocus::StartPaused, ACCENT),
-        ])),
+    clickable_line(
+        f,
         buttons,
+        vec![
+            (dim("         "), None),
+            (
+                button(if adding { "Starting…" } else { "Start download" }, flow.focus == DetailsFocus::Start, OK),
+                Some(Click::Button(DetailsFocus::Start)),
+            ),
+            (Span::raw("   "), None),
+            (button("Start paused", flow.focus == DetailsFocus::StartPaused, ACCENT), Some(Click::Button(DetailsFocus::StartPaused))),
+        ],
+        hits,
     );
-    f.render_widget(
-        Paragraph::new(hints(&[("enter", "start"), ("tab ↑↓", "move"), ("c", "change folder"), ("1-5", "quick folder"), ("esc", "back")])),
-        hint,
-    );
+    hint_bar(f, hint, &[("enter", "start"), ("tab ↑↓", "move"), ("c", "change folder"), ("1-5", "quick folder"), ("esc", "back")], hits);
 }
 
-fn pick_folder(f: &mut Frame, flow: &AddFlow, b: &Browser, area: Rect) {
+fn pick_folder(f: &mut Frame, b: &Browser, area: Rect, hits: &Hits) {
     let r = centered(area, 90, area.height.saturating_sub(4).clamp(12, 32));
     let inner = frame(f, r, "Choose download folder", ACCENT);
     let [path, list, err, use_row, hint] = Layout::vertical([
@@ -335,26 +366,24 @@ fn pick_folder(f: &mut Frame, flow: &AddFlow, b: &Browser, area: Rect) {
     ])
     .areas(inner);
     f.render_widget(Paragraph::new(Line::from(vec![dim("in "), Span::styled(tilde(&b.cwd), Style::new().fg(WARN))])), path);
-    browser_list(f, b, list, true);
+    browser_list(f, b, list, true, hits);
     if let Some(e) = &b.error {
         f.render_widget(Paragraph::new(Span::styled(e.as_str(), Style::new().fg(BAD))), err);
     }
     let free = fsbrowse::free_space(&b.cwd).map(|v| format!("  {} free", fmt::bytes(v))).unwrap_or_default();
-    let _ = flow;
     let suffix = "  (s)";
     let room = (use_row.width as usize).saturating_sub(free.chars().count() + suffix.len() + 10);
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            button(&format!("Use {}", tail(&tilde(&b.cwd), room)), true, OK),
-            dim(free),
-            dim(suffix),
-        ])),
+    clickable_line(
+        f,
         use_row,
+        vec![
+            (button(&format!("Use {}", tail(&tilde(&b.cwd), room)), true, OK), key_for("s").map(Click::Key)),
+            (dim(free), None),
+            (dim(suffix), None),
+        ],
+        hits,
     );
-    f.render_widget(
-        Paragraph::new(hints(&[("↑↓", "move"), ("enter →", "open"), ("←", "up"), ("s", "use this folder"), ("~", "home"), ("esc", "back")])),
-        hint,
-    );
+    hint_bar(f, hint, &[("↑↓", "move"), ("enter →", "open"), ("←", "up"), ("s", "use this folder"), ("~", "home"), ("esc", "back")], hits);
 }
 
 #[cfg(test)]

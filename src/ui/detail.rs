@@ -3,12 +3,12 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, LineGauge, Paragraph, Sparkline, Wrap},
+    widgets::{Block, BorderType, Cell, LineGauge, Paragraph, Row, Sparkline, Table, Wrap},
 };
 
-use super::{ACCENT, BAD, DIM, MainLayout, OK, SEL_BG, WARN, dim, list::{bar, eta_text}, state_icon, tab_label, tilde, title};
+use super::{ACCENT, BAD, DIM, MainLayout, OK, SEL_BG, WARN, clickable_line, dim, list::{bar, eta_text}, state_icon, tab_label, tilde, title};
 use crate::{
-    app::{App, DetailTab},
+    app::{App, Click, DetailTab},
     engine::TorrentView,
     fmt,
 };
@@ -27,23 +27,24 @@ pub fn draw(f: &mut Frame, app: &App, lay: &MainLayout) {
     }
 
     // Tab bar: " 1 Files " " 2 Speed " " 3 Info " — positions match MainLayout::tab_at.
-    let mut spans = vec![];
+    let mut parts = vec![];
     for (i, tab) in DetailTab::ALL.iter().enumerate() {
         if i > 0 {
-            spans.push(Span::raw(" "));
+            parts.push((Span::raw(" "), None));
         }
         let st = if *tab == app.detail_tab {
             Style::new().fg(ratatui::style::Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
         } else {
             Style::new().fg(DIM)
         };
-        spans.push(Span::styled(tab_label(i, *tab), st));
+        parts.push((Span::styled(tab_label(i, *tab), st), Some(Click::Tab(*tab))));
     }
-    f.render_widget(Paragraph::new(Line::from(spans)), lay.tabs);
+    clickable_line(f, lay.tabs, parts, &app.hits);
 
     let body = Rect::new(inner.x + 1, inner.y + 2, inner.width.saturating_sub(2), inner.height.saturating_sub(2));
     match app.detail_tab {
         DetailTab::Files => files(f, app, t, body),
+        DetailTab::Peers => peers(f, app, t, body),
         DetailTab::Speed => speed(f, app, t, body),
         DetailTab::Info => info(f, t, body),
     }
@@ -137,6 +138,91 @@ fn files(f: &mut Frame, app: &App, t: &TorrentView, area: Rect) {
         let r = Rect::new(list.x + list.width.saturating_sub(more.width() as u16), list.y + list.height, more.width() as u16, 1);
         if r.y < area.y + area.height + 1 {
             f.render_widget(Paragraph::new(more), r);
+        }
+    }
+}
+
+fn rate(bps: f64) -> String {
+    if bps < 1.0 { "—".into() } else { format!("{}/s", fmt::bytes(bps as u64)) }
+}
+
+fn peers(f: &mut Frame, app: &App, t: &TorrentView, area: Rect) {
+    if area.height < 2 {
+        return;
+    }
+    let [head, table_area] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    let incoming = t.peers.iter().filter(|p| p.incoming).count();
+    let tcp = t.peers.iter().filter(|p| p.via == "TCP").count();
+    let utp = t.peers.iter().filter(|p| p.via == "uTP").count();
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(format!("{} connected", t.peers.len()), Style::new().fg(OK).add_modifier(Modifier::BOLD)),
+            dim(format!("   {} known · {tcp} TCP · {utp} uTP · {incoming} incoming", t.peers_seen)),
+        ])),
+        head,
+    );
+    if t.peers.is_empty() {
+        let why = match t.state {
+            crate::engine::TorrentState::Paused => "paused — no peer connections",
+            crate::engine::TorrentState::Init => "checking existing data…",
+            crate::engine::TorrentState::Error => "torrent failed — see Info",
+            _ if t.file_count == 0 => "resolving metadata…",
+            _ => "looking for peers…",
+        };
+        f.render_widget(Paragraph::new(dim(format!("\n{why}"))), table_area);
+        return;
+    }
+
+    // Fastest first, then by amount received.
+    let mut rows: Vec<(&crate::engine::PeerView, f64, f64)> =
+        t.peers.iter().map(|p| { let (d, u) = app.peer_rate(t.id, &p.addr); (p, d, u) }).collect();
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.downloaded.cmp(&a.0.downloaded)).then(a.0.addr.cmp(&b.0.addr)));
+
+    let wide = table_area.width >= 96;
+    let mid = table_area.width >= 72;
+    let visible = table_area.height.saturating_sub(1) as usize;
+    let skip = app.file_scroll.min(rows.len().saturating_sub(visible));
+    let body = rows.iter().skip(skip).take(visible).map(|(p, d, u)| {
+        let mut cells = vec![
+            Cell::from(Line::from(vec![
+                Span::raw(p.addr.clone()),
+                if p.incoming { dim(" ←") } else { Span::raw("") },
+            ])),
+        ];
+        if mid {
+            cells.push(Cell::from(p.client.clone().unwrap_or_else(|| "—".into())));
+        }
+        cells.push(Cell::from(dim(p.via.clone())));
+        cells.push(Cell::from(Span::styled(rate(*d), Style::new().fg(if *d >= 1.0 { OK } else { DIM }))));
+        cells.push(Cell::from(Span::styled(rate(*u), Style::new().fg(if *u >= 1.0 { WARN } else { DIM }))));
+        cells.push(Cell::from(fmt::bytes(p.downloaded)));
+        if wide {
+            cells.push(Cell::from(fmt::bytes(p.uploaded)));
+            cells.push(Cell::from(p.pieces.to_string()));
+        }
+        Row::new(cells)
+    });
+    let mut header = vec!["Address"];
+    let mut widths = vec![Constraint::Fill(1)];
+    if mid {
+        header.push("Client");
+        widths.push(Constraint::Fill(1));
+    }
+    header.extend(["Via", "↓ Down", "↑ Up", "Received"]);
+    widths.extend([Constraint::Length(5), Constraint::Length(11), Constraint::Length(11), Constraint::Length(10)]);
+    if wide {
+        header.extend(["Sent", "Pieces"]);
+        widths.extend([Constraint::Length(10), Constraint::Length(6)]);
+    }
+    let table = Table::new(body, widths)
+        .header(Row::new(header).style(Style::new().fg(DIM).add_modifier(Modifier::BOLD)))
+        .column_spacing(1);
+    f.render_widget(table, table_area);
+    if rows.len() > visible && visible > 0 {
+        let more = format!(" {}–{} of {} · J/K or wheel to scroll ", skip + 1, (skip + visible).min(rows.len()), rows.len());
+        let w = more.chars().count() as u16;
+        if head.width > w {
+            f.render_widget(Paragraph::new(dim(more)), Rect::new(head.x + head.width - w, head.y, w, 1));
         }
     }
 }

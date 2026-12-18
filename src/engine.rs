@@ -44,6 +44,21 @@ pub struct FileView {
     pub done: u64,
 }
 
+/// One connected peer. Speeds are not reported by librqbit; the app derives
+/// them from byte counters between snapshots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerView {
+    pub addr: String,
+    /// From the peer's extended handshake, e.g. "qBittorrent 5.0.1".
+    pub client: Option<String>,
+    /// "TCP", "uTP" or "SOCKS".
+    pub via: String,
+    pub downloaded: u64,
+    pub uploaded: u64,
+    pub pieces: u32,
+    pub incoming: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TorrentView {
     pub id: usize,
@@ -60,6 +75,8 @@ pub struct TorrentView {
     pub file_count: usize,
     /// Empty unless this torrent was requested via `snapshot(files_for)`.
     pub files: Vec<FileView>,
+    /// Connected peers; same rule as `files`.
+    pub peers: Vec<PeerView>,
     pub out_dir: PathBuf,
     pub error: Option<String>,
 }
@@ -317,6 +334,32 @@ impl Engine {
     }
 }
 
+fn peers_of(h: &Arc<ManagedTorrent>) -> Vec<PeerView> {
+    let Some(live) = h.live() else { return Vec::new() };
+    let snap = live.per_peer_stats_snapshot(Default::default());
+    let mut v: Vec<PeerView> = snap
+        .peers
+        .into_iter()
+        .map(|(addr, p)| PeerView {
+            addr,
+            client: p.client_name.filter(|c| !c.trim().is_empty()),
+            via: match p.conn_kind.map(|k| format!("{k:?}")).as_deref() {
+                Some("Tcp") => "TCP".into(),
+                Some("Utp") => "uTP".into(),
+                Some("Socks") => "SOCKS".into(),
+                Some(o) => o.to_owned(),
+                None => "—".into(),
+            },
+            downloaded: p.counters.fetched_bytes,
+            uploaded: p.counters.uploaded_bytes,
+            pieces: p.counters.downloaded_and_checked_pieces,
+            incoming: p.counters.incoming_connections > 0,
+        })
+        .collect();
+    v.sort_by(|a, b| a.addr.cmp(&b.addr));
+    v
+}
+
 /// Remaining bytes at `mib_s` MiB/s; None when stalled.
 pub fn eta_of(remaining: u64, mib_s: f64) -> Option<Duration> {
     let bps = mib_s * 1024.0 * 1024.0;
@@ -381,6 +424,7 @@ fn view_of(id: usize, h: &Arc<ManagedTorrent>, with_files: bool) -> TorrentView 
         state,
         file_count,
         files,
+        peers: if with_files { peers_of(h) } else { Vec::new() },
         out_dir: h.output_folder().to_path_buf(),
         error: st.error.clone(),
     }

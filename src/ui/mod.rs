@@ -1,5 +1,5 @@
-//! Rendering. `draw` is a pure function of `App`; `main_layout` is shared
-//! with the reducer for mouse hit-testing.
+//! Rendering. `draw` paints `App` and records clickable regions into
+//! `app.hits`, which the reducer uses to turn mouse clicks into actions.
 
 mod detail;
 mod list;
@@ -7,16 +7,17 @@ mod modals;
 
 use std::path::Path;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Position, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
 };
 
 use crate::{
-    app::{App, DetailTab, Modal, StatusKind},
+    app::{App, Click, DetailTab, Hits, Modal, StatusKind},
     engine::TorrentState,
     fmt,
 };
@@ -40,17 +41,59 @@ pub(crate) fn dim(s: impl Into<String>) -> Span<'static> {
     Span::styled(s.into(), Style::new().fg(DIM))
 }
 
-/// `key label · key label` hint line.
-pub(crate) fn hints(pairs: &[(&str, &str)]) -> Line<'static> {
-    let mut spans = vec![Span::raw(" ")];
+/// Record a clickable region.
+pub(crate) fn hit(hits: &Hits, r: Rect, c: Click) {
+    if r.width > 0 && r.height > 0 {
+        hits.borrow_mut().push((r, c));
+    }
+}
+
+/// Render `parts` as one line in `area`; parts carrying a `Click` become
+/// clickable at exactly the columns they occupy.
+pub(crate) fn clickable_line(f: &mut Frame, area: Rect, parts: Vec<(Span<'static>, Option<Click>)>, hits: &Hits) {
+    if area.height == 0 {
+        return;
+    }
+    let right = area.x + area.width;
+    let mut x = area.x;
+    for (s, c) in &parts {
+        let w = s.width() as u16;
+        if let Some(c) = c {
+            hit(hits, Rect::new(x, area.y, w.min(right.saturating_sub(x)), 1), c.clone());
+        }
+        x = x.saturating_add(w);
+    }
+    let spans: Vec<Span> = parts.into_iter().map(|(s, _)| s).collect();
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The key a hint label stands for, so clicking the hint presses it.
+pub(crate) fn key_for(k: &str) -> Option<KeyEvent> {
+    let plain = |c| Some(KeyEvent::new(c, KeyModifiers::NONE));
+    match k {
+        "space" => plain(KeyCode::Char(' ')),
+        "enter" | "enter →" => plain(KeyCode::Enter),
+        "esc" => plain(KeyCode::Esc),
+        "tab" | "tab ↑↓" => plain(KeyCode::Tab),
+        "←" => plain(KeyCode::Left),
+        "ctrl-h" => Some(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL)),
+        k if k.chars().count() == 1 => plain(KeyCode::Char(k.chars().next()?)),
+        _ => None,
+    }
+}
+
+/// `key label  key label` hint bar; every hint is clickable.
+pub(crate) fn hint_bar(f: &mut Frame, area: Rect, pairs: &[(&str, &str)], hits: &Hits) {
+    let mut parts = vec![(Span::raw(" "), None)];
     for (i, (k, v)) in pairs.iter().enumerate() {
         if i > 0 {
-            spans.push(dim("  "));
+            parts.push((dim("  "), None));
         }
-        spans.push(key(k));
-        spans.push(dim(format!(" {v}")));
+        let c = key_for(k).map(Click::Key);
+        parts.push((key(k), c.clone()));
+        parts.push((dim(format!(" {v}")), c));
     }
-    Line::from(spans)
+    clickable_line(f, area, parts, hits);
 }
 
 /// Replace the home directory prefix with `~`.
@@ -84,52 +127,8 @@ pub struct MainLayout {
     pub footer: Rect,
 }
 
-fn tab_label(i: usize, t: DetailTab) -> String {
+pub(crate) fn tab_label(i: usize, t: DetailTab) -> String {
     format!(" {} {} ", i + 1, t.title())
-}
-
-impl MainLayout {
-    /// Torrent index under `p`, mirroring the table's scroll offset.
-    pub fn row_at(&self, p: Position, selected: usize, n: usize) -> Option<usize> {
-        if !self.list.contains(p) || n == 0 {
-            return None;
-        }
-        let first = self.list.y + 2; // border + header
-        let visible = self.list.height.saturating_sub(3) as usize;
-        if p.y < first || visible == 0 {
-            return None;
-        }
-        let offset = (selected + 1).saturating_sub(visible);
-        let i = offset + (p.y - first) as usize;
-        (i < n).then_some(i)
-    }
-
-    fn tab_ranges(&self) -> Vec<(DetailTab, u16, u16)> {
-        let mut x = self.tabs.x;
-        DetailTab::ALL
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let w = tab_label(i, *t).chars().count() as u16;
-                let r = (*t, x, x + w);
-                x += w + 1;
-                r
-            })
-            .collect()
-    }
-
-    pub fn tab_at(&self, p: Position) -> Option<DetailTab> {
-        if !self.tabs.contains(p) {
-            return None;
-        }
-        self.tab_ranges().into_iter().find(|(_, a, b)| p.x >= *a && p.x < *b).map(|(t, ..)| t)
-    }
-
-    /// A clickable point on tab `t` (for tests).
-    pub fn tab_pos(&self, t: DetailTab) -> (u16, u16) {
-        let (_, a, _) = self.tab_ranges().into_iter().find(|(x, ..)| *x == t).unwrap();
-        (a + 1, self.tabs.y)
-    }
 }
 
 pub fn main_layout(area: Rect, app: &App) -> MainLayout {
@@ -155,6 +154,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         f.render_widget(Paragraph::new("rtt: terminal too small"), area);
         return;
     }
+    app.hits.borrow_mut().clear();
     let lay = main_layout(area, app);
     draw_header(f, app, lay.header);
     if app.torrents.is_empty() {
@@ -165,13 +165,18 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
     draw_footer(f, app, lay.footer);
 
+    if app.modal.is_some() {
+        // Only the dialog on top is clickable.
+        app.hits.borrow_mut().clear();
+    }
+    let hits = &app.hits;
     match &app.modal {
         None => {}
-        Some(Modal::Help) => modals::help(f, area),
-        Some(Modal::Add(flow)) => modals::add(f, flow, area),
+        Some(Modal::Help) => modals::help(f, area, hits),
+        Some(Modal::Add(flow)) => modals::add(f, flow, area, hits),
         Some(Modal::Remove { name, choice, .. }) => {
             let dir = app.selected_torrent().map(|t| tilde(&t.out_dir)).unwrap_or_default();
-            modals::remove(f, name, *choice, &dir, area)
+            modals::remove(f, name, *choice, &dir, area, hits)
         }
     }
 }
@@ -209,33 +214,31 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
+    if app.modal.is_none() {
+        match app.selected_torrent() {
+            None => hint_bar(f, area, &[("a", "add torrent"), ("paste", "magnet or file"), ("?", "help"), ("q", "quit")], &app.hits),
+            Some(t) => {
+                let toggle = match t.state {
+                    TorrentState::Paused | TorrentState::Error => "resume",
+                    _ => "pause",
+                };
+                hint_bar(
+                    f,
+                    area,
+                    &[("space", toggle), ("a", "add"), ("o", "open folder"), ("d", "remove"), ("?", "help"), ("q", "quit")],
+                    &app.hits,
+                )
+            }
+        }
+    }
+    // Status sits on the right so the hints stay visible and clickable.
     if let Some((msg, kind)) = app.status_text() {
         let (icon, color) = if kind == StatusKind::Error { ("✗", BAD) } else { ("✓", OK) };
-        f.render_widget(Paragraph::new(Span::styled(format!(" {icon} {msg}"), Style::new().fg(color))), area);
-        return;
+        let text = format!(" {icon} {msg} ");
+        let w = (text.chars().count() as u16).min(area.width);
+        let r = Rect::new(area.x + area.width - w, area.y, w, area.height.min(1));
+        f.render_widget(Paragraph::new(Span::styled(text, Style::new().fg(color).add_modifier(Modifier::BOLD))), r);
     }
-    if app.modal.is_some() {
-        return;
-    }
-    let line = match app.selected_torrent() {
-        None => hints(&[("a", "add torrent"), ("paste", "magnet or file"), ("?", "help"), ("q", "quit")]),
-        Some(t) => {
-            let toggle = match t.state {
-                TorrentState::Paused | TorrentState::Error => "resume",
-                _ => "pause",
-            };
-            hints(&[
-                ("space", toggle),
-                ("a", "add"),
-                ("o", "open folder"),
-                ("d", "remove"),
-                ("1-3", "tabs"),
-                ("?", "help"),
-                ("q", "quit"),
-            ])
-        }
-    };
-    f.render_widget(Paragraph::new(line), area);
 }
 
 #[cfg(test)]
@@ -264,6 +267,17 @@ mod tests {
             state,
             file_count: 1,
             files: vec![FileView { name: "debian-13.iso".into(), len: 4_000_000_000, done: 3_000_000_000 }],
+            peers: (0..30)
+                .map(|i| crate::engine::PeerView {
+                    addr: format!("10.0.0.{i}:6881"),
+                    client: Some("qBittorrent 5.0.1".into()),
+                    via: if i % 3 == 0 { "uTP".into() } else { "TCP".into() },
+                    downloaded: i * 1_000_000,
+                    uploaded: 0,
+                    pieces: i as u32,
+                    incoming: i % 7 == 0,
+                })
+                .collect(),
             out_dir: PathBuf::from("/dl"),
             error: None,
         }
@@ -314,6 +328,23 @@ mod tests {
         assert!(s.contains("75%"));
         assert!(s.contains("space pause"));
         assert!(s.contains("1 Files"));
+    }
+
+    #[test]
+    fn peers_tab_lists_peers() {
+        let mut app = app_with_torrent();
+        app.detail_tab = DetailTab::Peers;
+        let s = render(&app, 120, 40);
+        assert!(s.contains("30 connected"));
+        assert!(s.contains("qBittorrent 5.0.1"));
+        assert!(s.contains("uTP"));
+        assert!(s.contains("Received"));
+        // Biggest downloader first when no rate yet.
+        assert!(s.find("10.0.0.29:6881").unwrap() < s.find("10.0.0.28:6881").unwrap());
+        assert!(s.contains("of 30"), "scroll hint when peers overflow");
+        for (w, h) in [(80, 24), (40, 10)] {
+            render(&app, w, h);
+        }
     }
 
     #[test]

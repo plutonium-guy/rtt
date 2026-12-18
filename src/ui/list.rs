@@ -6,9 +6,9 @@ use ratatui::{
     widgets::{Block, BorderType, Cell, Paragraph, Row, Table, TableState},
 };
 
-use super::{ACCENT, DIM, OK, SEL_BG, WARN, dim, key, state_icon, tilde, title};
+use super::{ACCENT, DIM, OK, SEL_BG, WARN, dim, hit, key, state_icon, tilde, title};
 use crate::{
-    app::App,
+    app::{App, Click},
     engine::{TorrentState, TorrentView},
     fmt,
 };
@@ -105,6 +105,12 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
         .row_highlight_style(Style::new().bg(SEL_BG).add_modifier(Modifier::BOLD));
     let mut st = TableState::default().with_selected(Some(app.selected));
     f.render_stateful_widget(table, area, &mut st);
+    // Rows start below the border and header; mirror the table's scroll offset.
+    let visible = area.height.saturating_sub(3) as usize;
+    for i in 0..visible.min(app.torrents.len().saturating_sub(st.offset())) {
+        let r = Rect::new(area.x + 1, area.y + 2 + i as u16, area.width.saturating_sub(2), 1);
+        hit(&app.hits, r, Click::Row(st.offset() + i));
+    }
 }
 
 pub fn welcome(f: &mut Frame, app: &App, area: Rect) {

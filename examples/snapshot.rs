@@ -28,6 +28,23 @@ fn tv(id: usize, name: &str, total: u64, ratio: f64, down: f64, up: f64, state: 
         peers_seen: 180,
         state,
         file_count: files.len(),
+        peers: if down > 0.0 {
+            [("185.21.216.140:51413", "Transmission 4.0.6", "uTP"), ("91.121.83.12:6881", "qBittorrent 5.0.1", "TCP"), ("[2a01:4f8::2]:6881", "libtorrent 2.0.10", "TCP"), ("77.88.12.9:43211", "Deluge 2.1.1", "TCP"), ("203.0.113.7:6881", "", "TCP")]
+                .iter()
+                .enumerate()
+                .map(|(i, (a, c, v))| rtt::engine::PeerView {
+                    addr: (*a).into(),
+                    client: (!c.is_empty()).then(|| (*c).into()),
+                    via: (*v).into(),
+                    downloaded: ((5 - i as u64) * 180) << 20,
+                    uploaded: (i as u64) << 20,
+                    pieces: (5 - i as u32) * 45,
+                    incoming: i == 3,
+                })
+                .collect()
+        } else {
+            vec![]
+        },
         files: files.iter().enumerate().map(|(i, (n, l))| FileView { name: (*n).into(), len: *l, done: if i == 0 { *l } else { (*l as f64 * ratio) as u64 } }).collect(),
         out_dir: PathBuf::from("/Users/me/Downloads/rtorrent-tui"),
         error: None,
@@ -66,7 +83,7 @@ fn main() {
     if want("empty") {
         show("empty", &App::new("/Users/me/Downloads/rtorrent-tui".into()));
     }
-    for (k, tab) in [("files", DetailTab::Files), ("speed", DetailTab::Speed), ("info", DetailTab::Info)] {
+    for (k, tab) in [("files", DetailTab::Files), ("peers", DetailTab::Peers), ("speed", DetailTab::Speed), ("info", DetailTab::Info)] {
         if want(k) {
             app.detail_tab = tab;
             show(k, &app);
